@@ -206,6 +206,15 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
 .tag-pay.caja{background:var(--amber-bg);color:var(--amber)}
 .mv.nodesc .mv-amount.out{color:var(--muted)}
 .nodesc-note{font-size:12px;color:var(--amber);font-weight:600}
+/* ---- Resumen por WhatsApp ---- */
+.wa-to{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--muted);font-weight:600;margin:-4px 0 12px}
+.wa-to b{color:var(--ink)}
+.wa-prev{
+  width:100%;min-height:210px;border:1.5px solid #d9dfe5;border-radius:14px;padding:12px 14px;background:#f7f9fa;
+  font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink);resize:vertical;margin-bottom:12px;
+  -webkit-appearance:none;appearance:none;
+}
+.btn-wa{background:#1fa855;color:#fff}
 </style>
 </head>
 
@@ -290,6 +299,16 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     </div>
     <p class="sub" style="margin:12px 0 0">Todo se guarda solo en este dispositivo y navegador. Descarga un respaldo de vez en cuando.</p>
     <input type="file" id="restoreFile" accept="application/json,.json" hidden>
+  </section>
+
+  <!-- Resumen del día por WhatsApp -->
+  <section class="card" aria-label="Enviar resumen del día por WhatsApp">
+    <h2>Enviar resumen por WhatsApp</h2>
+    <div class="wa-to">Se envía a: <b>+56 9 3460 5231</b></div>
+    <label class="field"><span>Día del resumen</span><input class="input" id="waDate" type="date"></label>
+    <textarea class="wa-prev" id="waPreview" readonly aria-label="Vista previa del mensaje"></textarea>
+    <button class="btn btn-wa" data-action="send-wa">Enviar resumen por WhatsApp</button>
+    <p class="sub" style="margin:12px 0 0">Se abre WhatsApp con el mensaje listo; solo falta apretar enviar. El saldo pendiente es el saldo disponible actual.</p>
   </section>
 
   <p class="foot">Control de Saldo · montos en pesos chilenos (CLP)</p>
@@ -521,7 +540,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
    *  ESTADO Y ACCIONES (toda modificación pasa por aquí → guarda y repinta)
    * ===================================================================== */
   var state = freshState();
-  var ui = { method: 'efectivo', tab: 'insumos', cat: 'all', q: '', from: '', to: '', limit: PAGE_SIZE };
+  var ui = { method: 'efectivo', tab: 'insumos', cat: 'all', q: '', from: '', to: '', limit: PAGE_SIZE, waDate: '' };
 
   function commit() { saveState(); render(); }
 
@@ -667,7 +686,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
 
   function render() {
     var t = computeTotals(state);
-    renderHero(t); renderDuo(t); renderTabs(t); renderFilterChips(); renderHistory(); renderCats(t);
+    renderHero(t); renderDuo(t); renderTabs(t); renderFilterChips(); renderHistory(); renderCats(t); renderWA();
   }
 
   /* =====================================================================
@@ -873,6 +892,83 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
   }
 
   /* =====================================================================
+   *  RESUMEN DEL DÍA POR WHATSAPP
+   * ===================================================================== */
+  var WA_PHONE = '56934605231';       // +56 9 3460 5231 (formato internacional, sin "+")
+
+  /** Arma el texto del resumen para una fecha (YYYY-MM-DD). Devuelve '' si ese día no hay movimientos. */
+  function buildWAMessage(iso) {
+    var day = state.movements.filter(function (m) { return m.date === iso; });
+    if (!day.length) return '';
+    var p = iso.split('-').map(Number);
+    var wd = WEEKDAYS[new Date(p[0], p[1] - 1, p[2]).getDay()];
+    var t = computeTotals(state);
+    var L = [];
+    L.push('*Lomito Alemán · Resumen del día*');
+    L.push(wd + ' ' + p[2] + ' de ' + MONTHS_LONG[p[1] - 1] + ' de ' + p[0]);
+
+    var outs = day.filter(function (m) { return m.type === 'out'; });
+    var ins = day.filter(function (m) { return m.type === 'in'; });
+    var discount = 0, caja = 0;
+
+    if (outs.length) {
+      L.push('');
+      L.push('*GASTOS*');
+      CAT_KEYS.forEach(function (k) {
+        var items = outs.filter(function (m) { return m.category === k; });
+        if (!items.length) return;
+        var catTotal = 0, groups = {}, order = [];
+        items.forEach(function (m) {
+          catTotal += m.amount;
+          if (m.method === NO_DISCOUNT_METHOD) caja += m.amount; else discount += m.amount;
+          var key = norm(m.reason || 'sin motivo') + (m.method === NO_DISCOUNT_METHOD ? '|caja' : '');
+          if (!groups[key]) { groups[key] = { reason: m.reason || 'Sin motivo', total: 0, caja: m.method === NO_DISCOUNT_METHOD }; order.push(key); }
+          groups[key].total += m.amount;
+        });
+        L.push('');
+        L.push('_' + CATS[k].label + '_ · ' + money(catTotal));
+        order.forEach(function (key) {
+          var g = groups[key];
+          L.push('• ' + g.reason + ': ' + money(g.total) + (g.caja ? ' (caja)' : ''));
+        });
+      });
+      L.push('');
+      L.push('*Total gastado:* ' + money(discount + caja));
+      if (caja) L.push('(incluye ' + money(caja) + ' de efectivo de caja, que no descuenta del saldo)');
+    }
+
+    if (ins.length) {
+      var inTotal = 0;
+      ins.forEach(function (m) { inTotal += m.amount; });
+      L.push('');
+      L.push('*INGRESOS:* ' + money(inTotal));
+      ins.forEach(function (m) { L.push('• ' + (m.reason || 'Sin motivo') + ': ' + money(m.amount)); });
+    }
+
+    L.push('');
+    L.push('*SALDO PENDIENTE:* ' + money(t.balance));
+    return L.join('\n');
+  }
+
+  function renderWA() {
+    var inp = $('#waDate');
+    if (!ui.waDate) ui.waDate = todayISO();
+    if (inp.value !== ui.waDate) inp.value = ui.waDate;
+    var msg = buildWAMessage(ui.waDate);
+    $('#waPreview').value = msg || 'No hay movimientos registrados en esta fecha.';
+  }
+
+  function sendWA() {
+    var msg = buildWAMessage(ui.waDate);
+    if (!msg) { toast('No hay movimientos en esa fecha para enviar', true); return; }
+    var url = 'https://wa.me/' + WA_PHONE + '?text=' + encodeURIComponent(msg);
+    var a = document.createElement('a');
+    a.href = url; a.target = '_blank'; a.rel = 'noopener';
+    document.body.appendChild(a); a.click();
+    setTimeout(function () { a.remove(); }, 500);
+  }
+
+  /* =====================================================================
    *  EVENTOS
    * ===================================================================== */
   function findMovement(id) { return state.movements.find(function (m) { return m.id === id; }); }
@@ -919,6 +1015,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
         break;
       case 'more': ui.limit += PAGE_SIZE; renderHistory(); break;
       case 'export-csv': exportCSV(); break;
+      case 'send-wa': sendWA(); break;
       case 'backup': backup(); break;
       case 'restore': $('#restoreFile').click(); break;
       case 'reset':
@@ -941,6 +1038,11 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     var f = e.target.files && e.target.files[0];
     e.target.value = '';
     if (f) restoreFromFile(f);
+  });
+
+  $('#waDate').addEventListener('change', function (e) {
+    ui.waDate = isValidDate(e.target.value) ? e.target.value : todayISO();
+    renderWA();
   });
 
   // Si se modifica desde otra pestaña, se recarga para no pisar datos con una copia vieja.
