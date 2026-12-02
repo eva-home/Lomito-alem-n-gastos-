@@ -197,6 +197,15 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.err{background:var(--red-d)}
 .foot{color:var(--muted);font-size:12.5px;text-align:center;margin-top:18px}
+/* ---- Medio de pago ---- */
+.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;background:#eef1f4;padding:5px;border-radius:16px}
+.seg button{min-height:46px;border-radius:12px;font-weight:700;font-size:14px;color:var(--muted);padding:4px 2px;line-height:1.15}
+.seg button[aria-pressed="true"]{background:#fff;color:var(--ink);box-shadow:0 1px 4px rgba(15,28,43,.12)}
+.pay-hint{font-size:13px;font-weight:600;color:var(--amber);margin-top:6px;min-height:18px}
+.tag-pay{background:#eef1f4;color:var(--ink)}
+.tag-pay.caja{background:var(--amber-bg);color:var(--amber)}
+.mv.nodesc .mv-amount.out{color:var(--muted)}
+.nodesc-note{font-size:12px;color:var(--amber);font-weight:600}
 </style>
 </head>
 
@@ -225,7 +234,8 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     <p class="hero-msg" id="heroMsg"></p>
     <div class="hero-rows">
       <div class="hero-row"><span>Saldo inicial</span><div><b id="sInitial">$0</b><button class="mini" data-action="edit-initial">Ajustar</button></div></div>
-      <div class="hero-row"><span>Egresos acumulados</span><b id="sExpense">$0</b></div>
+      <div class="hero-row"><span>Egresos que descuentan</span><b id="sExpense">$0</b></div>
+      <div class="hero-row"><span>Efectivo de caja (no descuenta)</span><b id="sCaja">$0</b></div>
       <div class="hero-row"><span>Movimientos</span><b id="sCount">0</b></div>
     </div>
   </section>
@@ -308,6 +318,11 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
   var CAT_KEYS = ['insumos', 'fijos', 'otros'];
   var INCOME_SUGGESTIONS = ['Ventas', 'Aporte', 'Otros ingresos'];
 
+  // Medio de pago de los egresos. "caja" = efectivo de caja: se registra pero NO descuenta del saldo.
+  var METHODS = { efectivo: 'Efectivo', caja: 'Efectivo de caja', tarjeta: 'Tarjeta' };
+  var METHOD_KEYS = ['efectivo', 'caja', 'tarjeta'];
+  var NO_DISCOUNT_METHOD = 'caja';
+
   var MONTHS = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
   var MONTHS_LONG = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
   var WEEKDAYS = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
@@ -369,10 +384,12 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     if (!isValidDate(m.date)) return null;
     var category = null;
     if (type === 'out') category = CAT_KEYS.indexOf(m.category) !== -1 ? m.category : 'otros';
+    var method = type === 'out' ? (METHOD_KEYS.indexOf(m.method) !== -1 ? m.method : 'efectivo') : null;  // datos antiguos → efectivo
     return {
       id: typeof m.id === 'string' && m.id ? m.id : newId(),
       type: type,
       category: category,
+      method: method,
       amount: amount,
       reason: String(m.reason == null ? '' : m.reason).trim().slice(0, 80),
       date: m.date,
@@ -395,17 +412,22 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     return { initial: initial, movements: list };
   }
 
-  /** Saldo actual = saldo inicial + ingresos − egresos (siempre se recalcula desde cero). */
+  /** Saldo actual = saldo inicial + ingresos − egresos que descuentan (los de efectivo de caja no cuentan). */
   function computeTotals(state) {
-    var income = 0, expense = 0, byCat = {};
+    var income = 0, expense = 0, caja = 0, expenseCount = 0, cajaCount = 0, byCat = {};
     CAT_KEYS.forEach(function (k) { byCat[k] = { total: 0, count: 0 }; });
     state.movements.forEach(function (m) {
       if (m.type === 'in') income += m.amount;
-      else { expense += m.amount; byCat[m.category].total += m.amount; byCat[m.category].count++; }
+      else {
+        byCat[m.category].total += m.amount; byCat[m.category].count++;
+        if (m.method === NO_DISCOUNT_METHOD) { caja += m.amount; cajaCount++; }   // no toca el saldo
+        else { expense += m.amount; expenseCount++; }
+      }
     });
     return {
       income: income, expense: expense, balance: state.initial + income - expense,
-      count: state.movements.length, expenseCount: state.movements.filter(function (m) { return m.type === 'out'; }).length,
+      caja: caja, cajaCount: cajaCount, allExpense: expense + caja,
+      count: state.movements.length, expenseCount: expenseCount,
       byCat: byCat
     };
   }
@@ -444,12 +466,14 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     return s;
   }
   function buildCSV(movements) {
-    var rows = [['Fecha', 'Tipo', 'Categoría', 'Motivo', 'Monto (CLP)']];
+    var rows = [['Fecha', 'Tipo', 'Categoría', 'Motivo', 'Medio de pago', 'Descuenta del saldo', 'Monto (CLP)']];
     sortMovements(movements).forEach(function (m) {
       rows.push([
         m.date, m.type === 'in' ? 'Ingreso' : 'Egreso',
         m.type === 'in' ? 'Ingreso' : CATS[m.category].label,
-        m.reason, (m.type === 'in' ? '' : '-') + m.amount          // egresos en negativo: se puede sumar directo
+        m.reason, m.type === 'in' ? '' : METHODS[m.method],
+        m.type === 'in' ? 'Sí' : (m.method === NO_DISCOUNT_METHOD ? 'No' : 'Sí'),
+        (m.type === 'in' ? '' : '-') + m.amount          // egresos en negativo
       ]);
     });
     // separador ";" (Excel en español/Chile) + BOM UTF-8 para tildes
@@ -497,13 +521,13 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
    *  ESTADO Y ACCIONES (toda modificación pasa por aquí → guarda y repinta)
    * ===================================================================== */
   var state = freshState();
-  var ui = { tab: 'insumos', cat: 'all', q: '', from: '', to: '', limit: PAGE_SIZE };
+  var ui = { method: 'efectivo', tab: 'insumos', cat: 'all', q: '', from: '', to: '', limit: PAGE_SIZE };
 
   function commit() { saveState(); render(); }
 
   var actions = {
     addMovement: function (data) {
-      var m = sanitizeMovement({ type: data.type, category: data.category, amount: data.amount, reason: data.reason, date: data.date, id: newId(), createdAt: Date.now() });
+      var m = sanitizeMovement({ type: data.type, category: data.category, method: data.method, amount: data.amount, reason: data.reason, date: data.date, id: newId(), createdAt: Date.now() });
       if (!m) throw new Error('Datos inválidos');
       state.movements.push(m); commit(); return m;
     },
@@ -511,7 +535,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
       var i = state.movements.findIndex(function (x) { return x.id === id; });
       if (i < 0) throw new Error('Movimiento no encontrado');
       var old = state.movements[i];
-      var m = sanitizeMovement({ type: old.type, category: old.type === 'out' ? data.category : null, amount: data.amount, reason: data.reason, date: data.date, id: old.id, createdAt: old.createdAt });
+      var m = sanitizeMovement({ type: old.type, category: old.type === 'out' ? data.category : null, method: old.type === 'out' ? data.method : null, amount: data.amount, reason: data.reason, date: data.date, id: old.id, createdAt: old.createdAt });
       if (!m) throw new Error('Datos inválidos');
       state.movements[i] = m; commit(); return m;
     },
@@ -557,6 +581,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     setText('balance', money(t.balance));
     setText('sInitial', money(state.initial));
     setText('sExpense', money(t.expense));
+    setText('sCaja', money(t.caja));
     setText('sCount', String(t.count));
     var badge, msg;
     if (empty)              { badge = 'Sin datos';       msg = 'Toca “Ajustar” para ingresar tu saldo inicial.'; }
@@ -570,15 +595,19 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
   function renderDuo(t) {
     setText('dIncome', money(t.income));
     setText('dExpense', money(t.expense));
-    setText('dExpenseHint', t.expenseCount + (t.expenseCount === 1 ? ' egreso' : ' egresos'));
+    setText('dExpenseHint', t.expenseCount + (t.expenseCount === 1 ? ' egreso' : ' egresos') +
+      (t.cajaCount ? ' · ' + money(t.caja) + ' de caja aparte' : ''));
   }
 
   function mvHTML(m) {
     var isIn = m.type === 'in';
     var catTag = isIn ? '' : '<span class="tag tag-' + m.category + '">' + esc(CATS[m.category].label) + '</span>';
-    return '<li class="mv"><div class="mv-row"><div class="mv-info">' +
+    var isCaja = !isIn && m.method === NO_DISCOUNT_METHOD;
+    var payTag = isIn ? '' : '<span class="tag tag-pay' + (isCaja ? ' caja' : '') + '">' + esc(METHODS[m.method] || METHODS.efectivo) + '</span>';
+    var noteCaja = isCaja ? '<span class="nodesc-note">no descuenta saldo</span>' : '';
+    return '<li class="mv' + (isCaja ? ' nodesc' : '') + '"><div class="mv-row"><div class="mv-info">' +
       '<div class="mv-reason">' + esc(m.reason || 'Sin motivo') + '</div>' +
-      '<div class="mv-meta"><span class="tag tag-type ' + (isIn ? 'in' : 'out') + '">' + (isIn ? 'Ingreso' : 'Egreso') + '</span>' + catTag +
+      '<div class="mv-meta"><span class="tag tag-type ' + (isIn ? 'in' : 'out') + '">' + (isIn ? 'Ingreso' : 'Egreso') + '</span>' + catTag + payTag + noteCaja +
       '<time datetime="' + m.date + '">' + fmtDate(m.date) + '</time></div></div>' +
       '<div class="mv-amount ' + (isIn ? 'in' : 'out') + '">' + (isIn ? '+' : '−') + money(m.amount) + '</div></div>' +
       '<div class="mv-actions"><button class="sbtn" data-action="edit" data-id="' + esc(m.id) + '">Editar</button>' +
@@ -627,7 +656,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     var top = null, topVal = 0;
     CAT_KEYS.forEach(function (k) { if (t.byCat[k].total > topVal) { topVal = t.byCat[k].total; top = k; } });
     $('#cats').innerHTML = CAT_KEYS.map(function (k) {
-      var c = t.byCat[k], pct = t.expense > 0 ? Math.round(c.total * 100 / t.expense) : 0;
+      var c = t.byCat[k], pct = t.allExpense > 0 ? Math.round(c.total * 100 / t.allExpense) : 0;
       return '<div class="cat"><div class="cat-top"><div class="cat-name"><span class="tag tag-' + k + '">' + esc(CATS[k].label) + '</span>' +
         (k === top ? '<span class="top-badge">Mayor gasto</span>' : '') + '</div>' +
         '<div class="cat-total">' + money(c.total) + '</div></div>' +
@@ -698,6 +727,11 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     var cat = isIn ? null : (mv.category || cfg.category || ui.tab);
     var title = isEdit ? (isIn ? 'Editar ingreso' : 'Editar egreso') : (isIn ? 'Nuevo ingreso' : 'Nuevo egreso');
     var sugg = isIn ? INCOME_SUGGESTIONS : CATS[cat].suggestions;
+    var method = isIn ? null : (mv.method || ui.method || 'efectivo');
+    var payField = isIn ? '' :
+      '<div class="field"><span>Medio de pago</span><div class="seg" role="group" aria-label="Medio de pago">' +
+      METHOD_KEYS.map(function (k) { return '<button type="button" data-method="' + k + '" aria-pressed="false">' + esc(METHODS[k]) + '</button>'; }).join('') +
+      '</div><div class="pay-hint" id="payHint" role="status"></div></div>';
 
     var catField = isIn ? '' : (isEdit
       ? '<label class="field"><span>Categoría</span><select class="input" id="fCat">' +
@@ -712,6 +746,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
       '<label class="field"><span>Monto</span><div class="money"><b>$</b><input class="input" id="fAmount" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (mv.amount ? esc(money(mv.amount).slice(1)) : '') + '"></div></label>' +
       '<label class="field"><span>Motivo</span><input class="input" id="fReason" maxlength="80" autocomplete="off" placeholder="' + (isIn ? 'Ej: ventas del día' : 'Ej: compra de carne') + '" value="' + esc(mv.reason || '') + '"></label>' +
       '<div class="suggest">' + sugg.map(function (s) { return '<button type="button" data-sugg="' + esc(s) + '">' + esc(s) + '</button>'; }).join('') + '</div>' +
+      payField +
       '<label class="field"><span>Fecha</span><input class="input" id="fDate" type="date" value="' + (mv.date || todayISO()) + '"></label>' +
       '<p class="err" id="fErr" role="alert"></p>' +
       '<div class="btn-row"><button type="button" class="btn btn-ghost" data-sheet="cancel">Cancelar</button>' +
@@ -721,7 +756,16 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
 
     var form = $('#mvForm'), amount = $('#fAmount'), reason = $('#fReason'), date = $('#fDate'), err = $('#fErr');
     bindMoneyInput(amount, err);
+    function paintMethod() {
+      if (isIn) return;
+      var btns = form.querySelectorAll('[data-method]');
+      for (var i = 0; i < btns.length; i++) btns[i].setAttribute('aria-pressed', String(btns[i].getAttribute('data-method') === method));
+      $('#payHint').textContent = method === NO_DISCOUNT_METHOD ? 'Se registra el egreso, pero no se descuenta del saldo.' : '';
+    }
+    paintMethod();
     form.addEventListener('click', function (e) {
+      var pm = e.target.closest('[data-method]');
+      if (pm) { method = pm.getAttribute('data-method'); paintMethod(); return; }
       var b = e.target.closest('[data-sugg]');
       if (b) { reason.value = b.getAttribute('data-sugg'); err.textContent = ''; }
     });
@@ -735,14 +779,15 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
       if (!r) { err.textContent = 'Escribe el motivo del movimiento.'; reason.focus(); return; }
       if (!isValidDate(date.value)) { err.textContent = 'Elige una fecha válida.'; date.focus(); return; }
       var catVal = isIn ? null : (isEdit ? $('#fCat').value : cat);
-      var data = { type: cfg.type, category: catVal, amount: a.value, reason: r, date: date.value };
+      var data = { type: cfg.type, category: catVal, method: method, amount: a.value, reason: r, date: date.value };
+      if (!isIn) ui.method = method;
       try {
         if (isEdit) actions.updateMovement(mv.id, data); else actions.addMovement(data);
       } catch (ex) { err.textContent = 'No se pudo guardar. Revisa los datos.'; return; }
       closeSheet(true);
       if (isEdit) toast('Movimiento actualizado. Saldo recalculado.');
       else if (isIn) toast('Ingreso de ' + money(a.value) + ' registrado');
-      else toast('Egreso de ' + money(a.value) + ' registrado en ' + CATS[catVal].label);
+      else toast('Egreso de ' + money(a.value) + ' registrado en ' + CATS[catVal].label + (method === NO_DISCOUNT_METHOD ? ' (no descuenta saldo)' : ''));
     });
     amount.focus();
   }
@@ -751,7 +796,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
     openSheet(
       '<form id="iniForm" novalidate>' +
       '<div class="sheet-head"><h3>Saldo inicial</h3><button type="button" class="x" data-sheet="cancel" aria-label="Cerrar">×</button></div>' +
-      '<p class="sub">Es el dinero con el que partes. Saldo actual = saldo inicial + ingresos − egresos.</p>' +
+      '<p class="sub">Es el dinero con el que partes. Saldo actual = saldo inicial + ingresos − egresos (sin contar efectivo de caja).</p>' +
       '<label class="field"><span>Saldo inicial</span><div class="money"><b>$</b><input class="input" id="iAmount" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (state.initial ? esc(money(state.initial).slice(1)) : '') + '"></div></label>' +
       '<p class="err" id="iErr" role="alert"></p>' +
       '<div class="btn-row"><button type="button" class="btn btn-ghost" data-sheet="cancel">Cancelar</button><button type="submit" class="btn btn-green">Guardar</button></div></form>'
@@ -856,7 +901,7 @@ select.input{background-image:linear-gradient(45deg,transparent 50%,#64748b 50%)
         confirmDialog({
           title: 'Eliminar movimiento', danger: true, okText: 'Eliminar',
           messageHTML: '¿Eliminar <b>' + esc(d.reason || 'Sin motivo') + '</b> por <b>' + money(d.amount) + '</b>?<br>El saldo se recalculará (' +
-            (d.type === 'out' ? 'se devuelve este monto al saldo' : 'se descuenta este ingreso del saldo') + ').'
+            (d.type === 'out' ? (d.method === NO_DISCOUNT_METHOD ? 'era efectivo de caja, el saldo no cambia' : 'se devuelve este monto al saldo') : 'se descuenta este ingreso del saldo') + ').'
         }).then(function (ok) {
           if (!ok) return;
           if (actions.deleteMovement(id)) toast('Movimiento eliminado. Saldo recalculado.');
