@@ -1,5 +1,5 @@
 /* Service worker: permite abrir la app sin conexión. */
-var CACHE = 'lomito-saldo-v1';
+var CACHE = 'lomito-saldo-v3';
 var FILES = ['./', './index.html', './manifest.webmanifest', './logo.png',
   './apple-touch-icon.png', './icon-192.png', './icon-512.png'];
 
